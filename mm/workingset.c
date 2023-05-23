@@ -273,6 +273,11 @@ void lru_gen_refault(struct page *page, void *shadow)
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	lrugen = &lruvec->lrugen;
 
+	/* count refaults regardless of recency, like the active/inactive LRU */
+	if (type)
+		mod_lruvec_state(lruvec, WORKINGSET_REFAULT, delta);
+	mod_lruvec_state(lruvec, MGLRU_REFAULT_ANON + type, delta);
+
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
 	if ((token >> LRU_REFS_WIDTH) != (min_seq & (EVICTION_MASK >> LRU_REFS_WIDTH)))
 		goto unlock;
@@ -284,8 +289,7 @@ void lru_gen_refault(struct page *page, void *shadow)
 
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
 	if (type)
-		mod_lruvec_state(lruvec, WORKINGSET_REFAULT, delta);
-	mod_lruvec_state(lruvec, MGLRU_REFAULT_ANON + type, delta);
+		mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
 
 	/*
 	 * Count the following two cases as stalls:
