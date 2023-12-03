@@ -2622,6 +2622,9 @@ __call_rcu(struct rcu_head *head, rcu_callback_t func, bool kfree, bool lazy_in)
 }
 
 #ifdef CONFIG_RCU_LAZY
+static bool enable_rcu_lazy __read_mostly = !IS_ENABLED(CONFIG_RCU_LAZY_DEFAULT_OFF);
+module_param(enable_rcu_lazy, bool, 0444);
+
 /**
  * call_rcu_hurry() - Queue an RCU callback and flush any lazy callbacks
  * @head: structure to be used for queueing the RCU updates.
@@ -2636,6 +2639,8 @@ void call_rcu_hurry(struct rcu_head *head, rcu_callback_t func)
 	__call_rcu(head, func, 0, false);
 }
 EXPORT_SYMBOL_GPL(call_rcu_hurry);
+#else
+#define enable_rcu_lazy		false
 #endif
 
 /**
@@ -2675,7 +2680,7 @@ EXPORT_SYMBOL_GPL(call_rcu_hurry);
  */
 void call_rcu(struct rcu_head *head, rcu_callback_t func)
 {
-	__call_rcu(head, func, 0, IS_ENABLED(CONFIG_RCU_LAZY));
+	__call_rcu(head, func, 0, enable_rcu_lazy);
 }
 EXPORT_SYMBOL_GPL(call_rcu);
 
@@ -2688,7 +2693,7 @@ EXPORT_SYMBOL_GPL(call_rcu);
  */
 void kfree_call_rcu(struct rcu_head *head, rcu_callback_t func)
 {
-	__call_rcu(head, func, 1, IS_ENABLED(CONFIG_RCU_LAZY));
+	__call_rcu(head, func, 1, enable_rcu_lazy);
 }
 EXPORT_SYMBOL_GPL(kfree_call_rcu);
 
