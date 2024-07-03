@@ -1580,9 +1580,12 @@ static void _sde_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 				}
 			}
 
-			if (!shared_stage)
+			if (!shared_stage) {
 				_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
 						mixer, cstate->fod_dim_layer);
+
+				cstate->fod_dim_valid = true;
+			}
 		}
 	}
 
@@ -1695,6 +1698,9 @@ static void _sde_crtc_blend_setup(struct drm_crtc *crtc,
 		set_bit(SDE_CRTC_DIRTY_DIM_LAYERS, sde_crtc_state->dirty);
 		clear_bit(SDE_CRTC_DIRTY_DIM_LAYERS, &sde_crtc->revalidate_mask);
 	}
+
+	if (test_bit(SDE_CRTC_DIRTY_DIM_LAYERS, sde_crtc_state->dirty))
+		sde_crtc_state->fod_dim_valid = false;
 
 	for (i = 0; i < sde_crtc->num_mixers; i++) {
 		if (!mixer[i].hw_lm) {
