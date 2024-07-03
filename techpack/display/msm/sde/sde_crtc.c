@@ -5008,8 +5008,10 @@ sde_crtc_fod_atomic_check(struct sde_crtc_state *cstate,
 
 	cstate->fod_dim_layer = fod_dim_layer;
 
-	if (!fod_dim_layer)
+	if (!fod_dim_layer) {
+		set_bit(SDE_CRTC_DIRTY_DIM_LAYERS, cstate->dirty);
 		return;
+	}
 
 	for (plane_idx = 0; plane_idx < cnt; plane_idx++)
 		if (pstates[plane_idx].stage >= dim_layer_stage)
