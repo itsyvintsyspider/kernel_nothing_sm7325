@@ -2309,9 +2309,8 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 		// With ->lazy_len zero the bypass list is flushed by the GP kthread.
 		WRITE_ONCE(rdp->lazy_len, 0);
 		wake_nocb_gp(rdp, false, flags); // Releases ->nocb_lock.
-		sc->nr_to_scan -= _count;
 		count += _count;
-		if (sc->nr_to_scan <= 0)
+		if (count >= sc->nr_to_scan)
 			break;
 	}
 	return count ? count : SHRINK_STOP;
