@@ -1,48 +1,25 @@
 # NOTHING Phone(1) Release Note
-01. NOS 3.0(Spacewar-V3.0-250108-1938)
-  - The opensource of the initial release
-  - devicetree
-     Both of repository has moved to vendor/qcom/proprietary/devicetree/msm-extra in NOTHING opensource.
-     Please make sure the path of vendor_links is correct when you lunch and building image
-      - vendor/qcom/proprietary/camera-devicetree/
-      - vendor/qcom/proprietary/display-devicetree/display
-  - Supplementary note: Please verify the soft link yourself.
-    Qualcomm's original design
-    There is a symbolic link named 'vendor' in msm-5.4/arch/arm64/boot/dts/ that points to 'devicetree'.
-    msm-5.4/arch/arm64/boot/dts/vendor -> vendor/qcom/proprietary/devicetree
+This kernel branch (NOS-5.0) is for NOTHING OS 5.0 on the NOTHING Phone(1) (Spacewar, SM7325).
+Linux 5.4.302 (msm-5.4), used with the stock Spacewar V3.2 vendor and firmware.
 
-02. NOS 3.0(Spacewar-V3.0-250218-1552)
-  - No update
-
-03. NOS 3.0(Spacewar-V3.0-250303-1817)
-  - No update
-
-04. NOS 3.0(Spacewar-V3.0-250409-2129)
-  - No update
-
-05. NOS 3.2(Spacewar-V3.2-250610-1104)
-  - No update
-
-06. NOS 3.2(Spacewar-V3.2-250701-1737)
-  - No update
-
-07. NOS 3.2(Spacewar-V3.2-250804-2110)
-  - No update
-
-08. NOS 3.2(Spacewar-V3.2-250926-1631)
-  - No update
-
-09. NOS 3.2(Spacewar-V3.2-251219-1652)
-  - Update msm-5.4
-
-10. NOS 3.2(Spacewar-V3.2-260206-1016)
-  - No update
-
-11. NOS 3.2(Spacewar-V3.2-260416-1140)
-  - No update
-
-12. NOS 3.2(Spacewar-V3.2-260618-1045)
-  - No update
+01. NOS 5.0(Spacewar-C5.0-261106-1007)
+  - Kernel branch for NOTHING OS 5.0 on Phone(1), msm-5.4 (5.4.302)
+  - Display
+     msm_drm is built into the kernel, the stock vendor_boot stays unmodified.
+     Under-display fingerprint (FOD/UDFPS) display support:
+      - dim layer and FOD plane/zpos handling, FOD dimming table (rm692e5 default when the device tree has none)
+      - HBM opens only on a real press of the sensor, also for an unlock from AOD or screen off
+      - the HBM light is confined to the sensor circle, the rest of the panel stays dimmed
+  - Touch (focaltech)
+     FOD sensor and its position reporting, single tap sensor, click to wake dropped
+     Screen-off finger reporting used by the display to open HBM
+  - Memory
+     Multi-gen LRU fixes from the Android common kernel
+      - remove wait_event_killable() from the page table walker
+      - fix workingset refault and activation accounting
+      - retry pages written back while isolated, fix per-zone reclaim, fix a race in inc_min_seq()
+      - fix can_swap in lru_gen_look_around(), fix a crash during cgroup migration
+      - skip CMA pages when not available or not eligible, no file-backed pages from CMA in compaction
 
 # How do I submit patches to Android Common Kernels
 
