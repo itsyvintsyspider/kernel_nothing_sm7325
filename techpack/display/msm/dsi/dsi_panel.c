@@ -2422,6 +2422,21 @@ static int dsi_panel_parse_tlmm_gpio(struct dsi_panel *panel)
 	return 0;
 }
 
+/*
+ * Used when the panel DT has no qcom,fod-dim-lut (the stock Phone (1) dtbo
+ * has none). Same curve as the rm692e5 Visionox table, brightness is the
+ * 0..3515 backlight scale.
+ */
+static const struct brightness_alpha_pair fod_dim_lut_default[] = {
+	{0, 255}, {14, 248}, {28, 241}, {41, 235}, {138, 232}, {276, 223},
+	{414, 215}, {551, 206}, {689, 197}, {827, 188}, {965, 178},
+	{1103, 170}, {1241, 161}, {1378, 153}, {1516, 146}, {1654, 139},
+	{1792, 131}, {1930, 123}, {2068, 115}, {2205, 107}, {2343, 98},
+	{2481, 89}, {2619, 81}, {2757, 74}, {2895, 67}, {3033, 60},
+	{3170, 52}, {3308, 45}, {3446, 38}, {3460, 37}, {3474, 36},
+	{3487, 33}, {3501, 29}, {3515, 24},
+};
+
 static int dsi_panel_parse_fod_dim_lut(struct dsi_panel *panel,
 		struct dsi_parser_utils *utils)
 {
@@ -2432,7 +2447,17 @@ static int dsi_panel_parse_fod_dim_lut(struct dsi_panel *panel,
 	int rc;
 
 	count = utils->count_u32_elems(utils->data, prop_name);
-	if (count <= 0 || count % BRIGHTNESS_ALPHA_PAIR_LEN) {
+	if (count < 0) {
+		panel->fod_dim_lut = kmemdup(fod_dim_lut_default,
+					     sizeof(fod_dim_lut_default),
+					     GFP_KERNEL);
+		if (!panel->fod_dim_lut)
+			return -ENOMEM;
+		panel->fod_dim_lut_len = ARRAY_SIZE(fod_dim_lut_default);
+		return 0;
+	}
+
+	if (count == 0 || count % BRIGHTNESS_ALPHA_PAIR_LEN) {
 		DSI_ERR("[%s] invalid number of elements %d\n",
 			panel->name, count);
 		rc = -EINVAL;
