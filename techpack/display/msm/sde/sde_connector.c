@@ -5,6 +5,7 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/input.h>
 #include "msm_drv.h"
 #include "sde_dbg.h"
 
@@ -840,6 +841,158 @@ static int _sde_connector_update_dirty_properties(
 	return 0;
 }
 
+/*
+ * finger_flag only says that the UDFPS overlay is armed: userspace sets it as
+ * soon as the lock screen is shown, long before a finger arrives.  While the
+ * screen is on, finger HBM is therefore only opened once the touch panel
+ * reports a contact inside the sensor zone, and closed again when it lifts.
+ * With the screen off / in AOD the panel reports no touch events and the flag
+ * already follows the finger, so it is used as is.
+ */
+static unsigned int finger_hbm_press_gate = 1;
+module_param(finger_hbm_press_gate, uint, 0644);
+MODULE_PARM_DESC(finger_hbm_press_gate, "open finger HBM only while the sensor zone is touched");
+static int finger_hbm_x = 540;
+static int finger_hbm_y = 2160;
+static int finger_hbm_r = 150;
+module_param(finger_hbm_x, int, 0644);
+module_param(finger_hbm_y, int, 0644);
+module_param(finger_hbm_r, int, 0644);
+MODULE_PARM_DESC(finger_hbm_x, "sensor zone centre x (touch pixels)");
+MODULE_PARM_DESC(finger_hbm_y, "sensor zone centre y (touch pixels)");
+MODULE_PARM_DESC(finger_hbm_r, "sensor zone radius (touch pixels)");
+
+#define FOD_TOUCH_SLOTS 10
+
+static struct {
+	struct sde_connector *conn;
+	struct work_struct work;
+	bool registered;
+	bool inside;			/* any contact within the sensor zone */
+	int slot;
+	bool active[FOD_TOUCH_SLOTS];
+	int x[FOD_TOUCH_SLOTS];
+	int y[FOD_TOUCH_SLOTS];
+} fod_touch;
+
+static DEFINE_MUTEX(fod_hbm_lock);
+
+static bool fod_touch_zone_pressed(void)
+{
+	long r = finger_hbm_r;
+	int i;
+
+	for (i = 0; i < FOD_TOUCH_SLOTS; i++) {
+		long dx = fod_touch.x[i] - finger_hbm_x;
+		long dy = fod_touch.y[i] - finger_hbm_y;
+
+		if (fod_touch.active[i] && dx * dx + dy * dy <= r * r)
+			return true;
+	}
+	return false;
+}
+
+static void fod_touch_event(struct input_handle *handle, unsigned int type,
+		unsigned int code, int value)
+{
+	bool inside;
+
+	if (type == EV_ABS) {
+		switch (code) {
+		case ABS_MT_SLOT:
+			if (value >= 0 && value < FOD_TOUCH_SLOTS)
+				fod_touch.slot = value;
+			break;
+		case ABS_MT_TRACKING_ID:
+			fod_touch.active[fod_touch.slot] = value >= 0;
+			break;
+		case ABS_MT_POSITION_X:
+			fod_touch.x[fod_touch.slot] = value;
+			break;
+		case ABS_MT_POSITION_Y:
+			fod_touch.y[fod_touch.slot] = value;
+			break;
+		}
+	} else if (type == EV_SYN && code == SYN_REPORT) {
+		inside = fod_touch_zone_pressed();
+		if (inside != READ_ONCE(fod_touch.inside)) {
+			WRITE_ONCE(fod_touch.inside, inside);
+			if (READ_ONCE(fod_touch.conn))
+				schedule_work(&fod_touch.work);
+		}
+	}
+}
+
+static int fod_touch_connect(struct input_handler *handler,
+		struct input_dev *dev, const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int rc;
+
+	if (!dev->name || strcmp(dev->name, "fts_ts"))
+		return -ENODEV;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "fod_touch";
+
+	rc = input_register_handle(handle);
+	if (rc)
+		goto err_free;
+
+	rc = input_open_device(handle);
+	if (rc)
+		goto err_unregister;
+
+	return 0;
+
+err_unregister:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return rc;
+}
+
+static void fod_touch_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id fod_touch_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+			 INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
+				BIT_MASK(ABS_MT_POSITION_X) },
+	},
+	{ },
+};
+
+static struct input_handler fod_touch_handler = {
+	.event		= fod_touch_event,
+	.connect	= fod_touch_connect,
+	.disconnect	= fod_touch_disconnect,
+	.name		= "sde_fod_touch",
+	.id_table	= fod_touch_ids,
+};
+
+/* Should finger HBM be open for the current flag and touch state? */
+static bool sde_connector_fod_hbm_wanted(struct sde_connector *c_conn)
+{
+	if (!c_conn->finger_flag)
+		return false;
+	if (!finger_hbm_press_gate || c_conn->lp_mode != SDE_MODE_DPMS_ON)
+		return true;
+	return READ_ONCE(fod_touch.inside);
+}
+
 static int _sde_connector_update_finger_hbm_status(
 				struct drm_connector *connector)
 {
@@ -869,7 +1022,8 @@ static int _sde_connector_update_finger_hbm_status(
         if (is_aosp) {
                 if (status == dsi_panel_get_fod_ui(display->panel))
                         return 0;
-        } else if (!c_conn->fingerlayer_dirty && (finger_hbm_flag == c_conn->finger_flag)) {
+        } else if (!c_conn->fingerlayer_dirty &&
+                   (finger_hbm_flag == sde_connector_fod_hbm_wanted(c_conn))) {
                 return 0;
         }
 
@@ -891,7 +1045,7 @@ static int _sde_connector_update_finger_hbm_status(
                 mutex_unlock(&display->panel->panel_lock);
                 finger_hbm_flag = status;
         } else {
-                finger_hbm_flag = c_conn->finger_flag;
+                finger_hbm_flag = sde_connector_fod_hbm_wanted(c_conn);
         }
 	if (finger_hbm_flag) {
 		SDE_ERROR("open hbm");
@@ -929,6 +1083,19 @@ static int _sde_connector_update_finger_hbm_status(
                 c_conn->fingerlayer_dirty = false;
 	SDE_ATRACE_END("_sde_connector_update_finger_hbm_statuss");
 	return 0;
+}
+
+static void fod_touch_work_fn(struct work_struct *work)
+{
+	struct sde_connector *c_conn = READ_ONCE(fod_touch.conn);
+
+	if (!c_conn || !c_conn->finger_flag)
+		return;
+
+	mutex_lock(&fod_hbm_lock);
+	c_conn->fingerlayer_dirty = true;
+	_sde_connector_update_finger_hbm_status(&c_conn->base);
+	mutex_unlock(&fod_hbm_lock);
 }
 
 static void _sde_connector_set_brightness_work(struct work_struct *work)
@@ -1067,7 +1234,9 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 
 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
 		//only dsi panel need open hbm
+		mutex_lock(&fod_hbm_lock);
 		rc = _sde_connector_update_finger_hbm_status(connector);
+		mutex_unlock(&fod_hbm_lock);
 		if (rc) {
 			SDE_ERROR("update hbm status failed\n");
 		}
@@ -3042,6 +3211,13 @@ static int _sde_connector_install_properties(struct drm_device *dev,
 	msm_property_install_range(&c_conn->property_info, "finger_flag",
 		0x0, 0, 255, 0, CONNECTOR_PROP_FINGER_FLAG);
 	c_conn->fingerlayer_dirty = false;
+
+	if (!fod_touch.registered) {
+		INIT_WORK(&fod_touch.work, fod_touch_work_fn);
+		if (!input_register_handler(&fod_touch_handler))
+			fod_touch.registered = true;
+	}
+	WRITE_ONCE(fod_touch.conn, c_conn);
 	c_conn->finger_flag = 0;
 
 	if (connector_type == DRM_MODE_CONNECTOR_DisplayPort)
