@@ -835,6 +835,27 @@ int sde_connector_clk_ctrl(struct drm_connector *connector, bool enable);
 int sde_connector_get_dpms(struct drm_connector *connector);
 
 /**
+ * struct sde_fod_hole - sensor circle that stays undimmed while finger HBM is on
+ * @cx: centre x in display pixels
+ * @cy: centre y in display pixels
+ * @r: radius in display pixels
+ * @corners: also dim the corners of the square around the circle
+ */
+struct sde_fod_hole {
+	int cx;
+	int cy;
+	int r;
+	bool corners;
+};
+
+/**
+ * sde_connector_fod_confine - should this crtc dim everything but the sensor
+ * @crtc: crtc about to be checked
+ * @hole: filled with the circle to leave undimmed
+ */
+bool sde_connector_fod_confine(struct drm_crtc *crtc, struct sde_fod_hole *hole);
+
+/**
  * sde_connector_set_qsync_params - set status of qsync_updated for current
  *                                  frame and update the cached qsync_mode
  * @connector: pointer to drm connector

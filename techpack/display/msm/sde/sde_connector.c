@@ -853,14 +853,29 @@ static unsigned int finger_hbm_press_gate = 1;
 module_param(finger_hbm_press_gate, uint, 0644);
 MODULE_PARM_DESC(finger_hbm_press_gate, "open finger HBM only while the sensor zone is touched");
 static int finger_hbm_x = 540;
-static int finger_hbm_y = 2160;
-static int finger_hbm_r = 150;
+static int finger_hbm_y = 2170;
+static int finger_hbm_r = 120;
 module_param(finger_hbm_x, int, 0644);
 module_param(finger_hbm_y, int, 0644);
 module_param(finger_hbm_r, int, 0644);
-MODULE_PARM_DESC(finger_hbm_x, "sensor zone centre x (touch pixels)");
-MODULE_PARM_DESC(finger_hbm_y, "sensor zone centre y (touch pixels)");
-MODULE_PARM_DESC(finger_hbm_r, "sensor zone radius (touch pixels)");
+MODULE_PARM_DESC(finger_hbm_x, "sensor centre x (touch pixels = display pixels)");
+MODULE_PARM_DESC(finger_hbm_y, "sensor centre y (touch pixels = display pixels)");
+MODULE_PARM_DESC(finger_hbm_r, "touch zone radius that counts as a press");
+
+/*
+ * While finger HBM is open, everything but the lit sensor circle is dimmed
+ * with kernel owned dim layers (see sde_crtc_fod_confine_atomic_check) so the
+ * panel brightness outside the circle stays at the user's level.
+ */
+static unsigned int fod_confine = 1;
+static int fod_hole_r = 98;
+static unsigned int fod_corners = 1;
+module_param(fod_confine, uint, 0644);
+module_param(fod_hole_r, int, 0644);
+module_param(fod_corners, uint, 0644);
+MODULE_PARM_DESC(fod_confine, "dim everything but the sensor circle while finger HBM is open");
+MODULE_PARM_DESC(fod_hole_r, "radius of the undimmed circle (display pixels)");
+MODULE_PARM_DESC(fod_corners, "also dim the four corners of the undimmed square");
 
 #define FOD_TOUCH_SLOTS 10
 
@@ -873,7 +888,38 @@ static struct {
 	bool active[FOD_TOUCH_SLOTS];
 	int x[FOD_TOUCH_SLOTS];
 	int y[FOD_TOUCH_SLOTS];
+	bool armed;			/* dim layer is on screen, HBM may open */
+	bool aod_down;			/* gesture mode reports a finger on the sensor */
+	unsigned long aod_ts;		/* when it did, stale after FOD_AOD_VALID_MS */
+	unsigned long hold_until;	/* HBM opened for such a finger, keep it */
 } fod_touch;
+
+/*
+ * The finger-up of a screen-off tap can get lost (rapid power presses
+ * interrupt the touch panel's suspend/resume), so a screen-off finger only
+ * counts for as long as an unlock scan can take.
+ */
+#define FOD_AOD_VALID_MS 2000
+
+static bool fod_aod_valid(void)
+{
+	return READ_ONCE(fod_touch.aod_down) &&
+	       time_before(jiffies, READ_ONCE(fod_touch.aod_ts) +
+				    msecs_to_jiffies(FOD_AOD_VALID_MS));
+}
+
+static bool fod_hold_active(void)
+{
+	unsigned long until = READ_ONCE(fod_touch.hold_until);
+
+	return until && time_before(jiffies, until);
+}
+
+/* A finger is on the sensor: the touch panel sees it or reports it screen off. */
+static bool fod_finger_down(void)
+{
+	return READ_ONCE(fod_touch.inside) || fod_aod_valid();
+}
 
 static DEFINE_MUTEX(fod_hbm_lock);
 
@@ -913,10 +959,21 @@ static void fod_touch_event(struct input_handle *handle, unsigned int type,
 			fod_touch.y[fod_touch.slot] = value;
 			break;
 		}
+	} else if (type == EV_KEY && code == KEY_FINGER) {
+		/* screen off: the panel only reports the finger as a key */
+		WRITE_ONCE(fod_touch.aod_down, !!value);
+		if (value)
+			WRITE_ONCE(fod_touch.aod_ts, jiffies);
+		SDE_DEBUG("fod gesture finger=%d\n", value);
+		if (value && READ_ONCE(fod_touch.conn))
+			schedule_work(&fod_touch.work);
 	} else if (type == EV_SYN && code == SYN_REPORT) {
 		inside = fod_touch_zone_pressed();
 		if (inside != READ_ONCE(fod_touch.inside)) {
 			WRITE_ONCE(fod_touch.inside, inside);
+			SDE_DEBUG("fod touch inside=%d\n", inside);
+			if (!inside)
+				WRITE_ONCE(fod_touch.hold_until, 0);
 			if (READ_ONCE(fod_touch.conn))
 				schedule_work(&fod_touch.work);
 		}
@@ -986,11 +1043,104 @@ static struct input_handler fod_touch_handler = {
 /* Should finger HBM be open for the current flag and touch state? */
 static bool sde_connector_fod_hbm_wanted(struct sde_connector *c_conn)
 {
-	if (!c_conn->finger_flag)
+	if (!c_conn->finger_flag) {
+		WRITE_ONCE(fod_touch.armed, false);
+		WRITE_ONCE(fod_touch.hold_until, 0);
 		return false;
-	if (!finger_hbm_press_gate || c_conn->lp_mode != SDE_MODE_DPMS_ON)
+	}
+	if (!finger_hbm_press_gate)
 		return true;
-	return READ_ONCE(fod_touch.inside);
+
+	/*
+	 * A screen-off tap keeps HBM open after the screen finishes waking:
+	 * the touch panel needs a while before it reports contacts again.
+	 */
+	if (fod_hold_active())
+		return true;
+	/* a plain wake sets the flag too, only a finger on the sensor counts */
+	if (!fod_finger_down())
+		return false;
+	if (READ_ONCE(fod_touch.armed))
+		return true;
+
+	/*
+	 * No touch event will start the sequence when the finger was already
+	 * down as the flag arrived: put the dim layer up first, the work then
+	 * arms and opens HBM.  Cannot commit from here, we are in a commit.
+	 */
+	schedule_work(&fod_touch.work);
+	return false;
+}
+
+/*
+ * Called by the crtc atomic check: should the crtc dim all but the sensor
+ * circle?  Wanted from the moment a finger sits on the sensor until it lifts,
+ * the HBM itself only opens once that dim layer has been committed.
+ */
+bool sde_connector_fod_confine(struct drm_crtc *crtc, struct sde_fod_hole *hole)
+{
+	struct sde_connector *c_conn = READ_ONCE(fod_touch.conn);
+
+	if (!fod_confine || !finger_hbm_press_gate || !c_conn ||
+	    !c_conn->encoder || c_conn->encoder->crtc != crtc)
+		return false;
+	if (!c_conn->finger_flag || !(fod_finger_down() || fod_hold_active()))
+		return false;
+
+	hole->cx = finger_hbm_x;
+	hole->cy = finger_hbm_y;
+	hole->r = fod_hole_r;
+	hole->corners = !!fod_corners;
+	return hole->r > 0;
+}
+
+/* Commit the current state again so the crtc re-runs its atomic check. */
+static int sde_connector_fod_commit(struct sde_connector *c_conn)
+{
+	struct drm_device *dev = c_conn->base.dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_state *state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_crtc *crtc;
+	int retry = 0;
+	int rc;
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	rc = drm_modeset_lock_all_ctx(dev, &ctx);
+	if (rc == -EDEADLK && retry++ < 5) {
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (rc)
+		goto fini;
+
+	crtc = c_conn->encoder ? c_conn->encoder->crtc : NULL;
+	if (!crtc || !crtc->state || !crtc->state->active) {
+		rc = -ENODEV;
+		goto drop;
+	}
+
+	state = drm_atomic_state_alloc(dev);
+	if (!state) {
+		rc = -ENOMEM;
+		goto drop;
+	}
+	state->acquire_ctx = &ctx;
+
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state))
+		rc = PTR_ERR(crtc_state);
+	else
+		rc = drm_atomic_add_affected_planes(state, crtc);
+	if (!rc)
+		rc = drm_atomic_commit(state);
+	drm_atomic_state_put(state);
+drop:
+	drm_modeset_drop_locks(&ctx);
+fini:
+	drm_modeset_acquire_fini(&ctx);
+	return rc;
 }
 
 static int _sde_connector_update_finger_hbm_status(
@@ -1089,13 +1239,47 @@ static void fod_touch_work_fn(struct work_struct *work)
 {
 	struct sde_connector *c_conn = READ_ONCE(fod_touch.conn);
 
+	bool down;
+
 	if (!c_conn || !c_conn->finger_flag)
 		return;
+
+	SDE_DEBUG("fod work: inside=%d aod=%d armed=%d lp=%d\n",
+		  READ_ONCE(fod_touch.inside), fod_aod_valid(),
+		  READ_ONCE(fod_touch.armed), c_conn->lp_mode);
+
+	down = fod_finger_down();
+
+	/*
+	 * Press: put the dim layer on screen first, only then open HBM, so the
+	 * panel never shows the whole frame at HBM brightness.  If the layer
+	 * cannot be committed the HBM still opens (unconfined) so the sensor
+	 * keeps working.
+	 */
+	if (down && !READ_ONCE(fod_touch.armed) && fod_confine &&
+	    finger_hbm_press_gate) {
+		int rc = sde_connector_fod_commit(c_conn);
+
+		SDE_DEBUG("fod dim layer commit rc=%d\n", rc);
+		WRITE_ONCE(fod_touch.armed, true);
+	} else if (down) {
+		WRITE_ONCE(fod_touch.armed, true);
+	}
+	if (down && fod_aod_valid() && !READ_ONCE(fod_touch.inside))
+		WRITE_ONCE(fod_touch.hold_until, READ_ONCE(fod_touch.aod_ts) +
+				msecs_to_jiffies(FOD_AOD_VALID_MS));
+
+	/* Release: close HBM first, then take the dim layer away again. */
+	if (!down)
+		WRITE_ONCE(fod_touch.armed, false);
 
 	mutex_lock(&fod_hbm_lock);
 	c_conn->fingerlayer_dirty = true;
 	_sde_connector_update_finger_hbm_status(&c_conn->base);
 	mutex_unlock(&fod_hbm_lock);
+
+	if (!down && fod_confine && finger_hbm_press_gate)
+		sde_connector_fod_commit(c_conn);
 }
 
 static void _sde_connector_set_brightness_work(struct work_struct *work)
@@ -1927,6 +2111,9 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 			c_conn->finger_flag = val;
 			c_conn->fingerlayer_dirty = true;
 		}
+		/* the touch work follows the connector userspace drives */
+		if (val)
+			WRITE_ONCE(fod_touch.conn, c_conn);
 	default:
 		break;
 	}
@@ -3217,7 +3404,8 @@ static int _sde_connector_install_properties(struct drm_device *dev,
 		if (!input_register_handler(&fod_touch_handler))
 			fod_touch.registered = true;
 	}
-	WRITE_ONCE(fod_touch.conn, c_conn);
+	if (connector_type == DRM_MODE_CONNECTOR_DSI)
+		WRITE_ONCE(fod_touch.conn, c_conn);
 	c_conn->finger_flag = 0;
 
 	if (connector_type == DRM_MODE_CONNECTOR_DisplayPort)
