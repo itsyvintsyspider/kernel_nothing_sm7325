@@ -1587,6 +1587,12 @@ static void _sde_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 				cstate->fod_dim_valid = true;
 			}
 		}
+		if (cstate->fod_confine_cnt) {
+			for (i = 0; i < cstate->fod_confine_cnt; i++)
+				_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
+						mixer, &cstate->fod_confine[i]);
+			cstate->fod_confine_valid = true;
+		}
 	}
 
 end:
@@ -1699,8 +1705,10 @@ static void _sde_crtc_blend_setup(struct drm_crtc *crtc,
 		clear_bit(SDE_CRTC_DIRTY_DIM_LAYERS, &sde_crtc->revalidate_mask);
 	}
 
-	if (test_bit(SDE_CRTC_DIRTY_DIM_LAYERS, sde_crtc_state->dirty))
+	if (test_bit(SDE_CRTC_DIRTY_DIM_LAYERS, sde_crtc_state->dirty)) {
 		sde_crtc_state->fod_dim_valid = false;
+		sde_crtc_state->fod_confine_valid = false;
+	}
 
 	for (i = 0; i < sde_crtc->num_mixers; i++) {
 		if (!mixer[i].hw_lm) {
@@ -5024,6 +5032,94 @@ sde_crtc_fod_atomic_check(struct sde_crtc_state *cstate,
 			pstates[plane_idx].stage++;
 }
 
+/*
+ * While a finger rests on the sensor and finger HBM is about to open, dim
+ * everything but the sensor circle so the panel boost only shows there.  The
+ * hardware has one dim layer per blend stage: an exclusive layer dims all
+ * outside the box around the circle, four inclusive layers take the corners
+ * of the box off again.  Needs free stages above the topmost plane, with too
+ * few the corners are dropped and with none the screen is left alone.
+ */
+static void sde_crtc_fod_confine_atomic_check(struct drm_crtc *crtc,
+		struct sde_crtc_state *cstate, struct plane_state *pstates,
+		int cnt, struct drm_display_mode *mode)
+{
+	struct sde_hw_dim_layer layers[SDE_FOD_CONFINE_MAX];
+	struct sde_fod_hole hole;
+	struct dsi_display *display;
+	struct sde_kms *kms;
+	unsigned int n = 0, want, i;
+	uint32_t stage = SDE_STAGE_0;
+	int x0, y0, x1, y1, s;
+	u32 alpha;
+
+	memset(layers, 0, sizeof(layers));
+
+	if (!sde_connector_fod_confine(crtc, &hole))
+		goto out;
+
+	kms = _sde_crtc_get_kms(crtc);
+	display = get_main_display();
+	if (!kms || !kms->catalog || !display || !display->panel)
+		goto out;
+
+	mutex_lock(&display->panel->panel_lock);
+	alpha = display->panel->fod_dim_alpha;
+	mutex_unlock(&display->panel->panel_lock);
+	if (!alpha)
+		goto out;
+
+	for (i = 0; i < cnt; i++)
+		if (pstates[i].sde_pstate->stage >= stage)
+			stage = pstates[i].sde_pstate->stage + 1;
+
+	if (stage >= kms->catalog->mixer[0].sblk->maxblendstages) {
+		SDE_DEBUG("no blend stage left for the fod dim layer\n");
+		goto out;
+	}
+	want = hole.corners ? SDE_FOD_CONFINE_MAX : 1;
+	want = min_t(unsigned int, want,
+		     kms->catalog->mixer[0].sblk->maxblendstages - stage);
+
+	x0 = max(hole.cx - hole.r, 0);
+	y0 = max(hole.cy - hole.r, 0);
+	x1 = min(hole.cx + hole.r, (int)mode->hdisplay);
+	y1 = min(hole.cy + hole.r, (int)mode->vdisplay);
+	if (x1 <= x0 || y1 <= y0)
+		goto out;
+
+	layers[0].flags = SDE_DRM_DIM_LAYER_EXCLUSIVE;
+	layers[0].rect.x = x0;
+	layers[0].rect.y = y0;
+	layers[0].rect.w = x1 - x0;
+	layers[0].rect.h = y1 - y0;
+	n = 1;
+
+	/* largest square in a corner that stays clear of the circle */
+	s = hole.r * 29 / 100;
+	for (i = 1; i < want && s > 0; i++) {
+		layers[i].flags = SDE_DRM_DIM_LAYER_INCLUSIVE;
+		layers[i].rect.x = (i & 1) ? x0 : x1 - s;
+		layers[i].rect.y = (i & 2) ? y0 : y1 - s;
+		layers[i].rect.w = s;
+		layers[i].rect.h = s;
+		n++;
+	}
+
+	for (i = 0; i < n; i++) {
+		layers[i].stage = stage + i;
+		layers[i].color_fill.color_3 = alpha;
+	}
+
+out:
+	if (n != cstate->fod_confine_cnt ||
+	    memcmp(layers, cstate->fod_confine, sizeof(layers))) {
+		memcpy(cstate->fod_confine, layers, sizeof(layers));
+		cstate->fod_confine_cnt = n;
+		set_bit(SDE_CRTC_DIRTY_DIM_LAYERS, cstate->dirty);
+	}
+}
+
 static int _sde_crtc_atomic_check_pstates(struct drm_crtc *crtc,
 		struct drm_crtc_state *state,
 		struct plane_state *pstates,
@@ -5059,6 +5155,8 @@ static int _sde_crtc_atomic_check_pstates(struct drm_crtc *crtc,
 	rc = _sde_crtc_check_zpos(state, sde_crtc, pstates, cstate, mode, cnt);
 	if (rc)
 		return rc;
+
+	sde_crtc_fod_confine_atomic_check(crtc, cstate, pstates, cnt, mode);
 
 	rc = _sde_crtc_check_secure_state(crtc, state, pstates, cnt);
 	if (rc)

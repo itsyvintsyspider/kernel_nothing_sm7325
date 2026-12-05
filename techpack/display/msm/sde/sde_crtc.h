@@ -434,6 +434,9 @@ enum sde_crtc_dirty_flags {
  * @scl3_lut_cfg: QSEED3 lut config
  * @new_perf: new performance state being requested
  */
+/* one exclusive dim layer for the sensor box plus its four corners */
+#define SDE_FOD_CONFINE_MAX 5
+
 struct sde_crtc_state {
 	struct drm_crtc_state base;
 
@@ -459,6 +462,9 @@ struct sde_crtc_state {
 	struct sde_hw_dim_layer dim_layer[SDE_MAX_DIM_LAYERS];
 	struct sde_hw_dim_layer *fod_dim_layer;
 	bool fod_dim_valid;
+	struct sde_hw_dim_layer fod_confine[SDE_FOD_CONFINE_MAX];
+	unsigned int fod_confine_cnt;
+	bool fod_confine_valid;
 	uint32_t num_ds;
 	uint32_t num_ds_enabled;
 	struct sde_hw_ds_cfg ds_cfg[SDE_MAX_DS_COUNT];
