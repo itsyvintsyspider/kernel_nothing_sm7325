@@ -3845,6 +3845,23 @@ static int add_unformed_module(struct module *mod)
 	mod->state = MODULE_STATE_UNFORMED;
 
 	mutex_lock(&module_mutex);
+
+	/*
+	 * The display driver is built into this kernel, but the prebuilt vendor
+	 * ramdisk still carries and loads a stock msm_drm.ko.  Report that load as
+	 * "already loaded" (init treats -EEXIST as success) instead of failing on
+	 * the duplicate exported symbols.
+	 */
+	if (!strcmp(mod->name, "msm_drm")) {
+		struct module *owner = NULL;
+
+		if (find_symbol("msm_dss_get_clk", &owner, NULL, NULL, true, false) &&
+		    !owner) {
+			err = -EEXIST;
+			goto out;
+		}
+	}
+
 	old = find_module_all(mod->name, strlen(mod->name), true);
 	if (old != NULL) {
 		if (old->state == MODULE_STATE_COMING
