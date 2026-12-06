@@ -2827,7 +2827,7 @@ static int rcu_pending(void)
 	check_cpu_stall(rdp);
 
 	/* Does this CPU need a deferred NOCB wakeup? */
-	if (rcu_nocb_need_deferred_wakeup(rdp))
+	if (rcu_nocb_need_deferred_wakeup(rdp, RCU_NOCB_WAKE))
 		return 1;
 
 	/* Is this CPU a NO_HZ_FULL CPU that should ignore RCU? */
