@@ -2623,7 +2623,7 @@ __call_rcu(struct rcu_head *head, rcu_callback_t func, bool kfree, bool lazy_in)
 
 #ifdef CONFIG_RCU_LAZY
 static bool enable_rcu_lazy __read_mostly = !IS_ENABLED(CONFIG_RCU_LAZY_DEFAULT_OFF);
-module_param(enable_rcu_lazy, bool, 0444);
+module_param(enable_rcu_lazy, bool, 0644);
 
 /**
  * call_rcu_hurry() - Queue an RCU callback and flush any lazy callbacks
