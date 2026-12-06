@@ -4948,11 +4948,18 @@ static ssize_t show_enabled(struct kobject *kobj, struct kobj_attribute *attr, c
 }
 
 /* see Documentation/admin-guide/mm/multigen_lru.rst for details */
+/* keep the Kconfig default, ignore the vendor init writes */
+static bool lru_gen_lock = !IS_ENABLED(CONFIG_LRU_GEN_ENABLED);
+module_param(lru_gen_lock, bool, 0644);
+
 static ssize_t store_enabled(struct kobject *kobj, struct kobj_attribute *attr,
 			     const char *buf, size_t len)
 {
 	int i;
 	unsigned int caps;
+
+	if (READ_ONCE(lru_gen_lock))
+		return len;
 
 	if (tolower(*buf) == 'n')
 		caps = 0;
